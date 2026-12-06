@@ -1,3 +1,5 @@
+name: bestieverse
+
 x-logging: &default-logging
   driver: json-file
   options:
@@ -29,7 +31,7 @@ services:
     logging: *default-logging
 
   migrate:
-    image: artemhhh/bestieverse-migrate:${APP_VERSION:?APP_VERSION is required}
+    image: artemhhh/bestieverse-migrate:${IMAGE_TAG:?IMAGE_TAG is required}
     build:
       context: .
       dockerfile: cmd/migrate/Dockerfile
@@ -44,7 +46,7 @@ services:
     logging: *default-logging
 
   bot:
-    image: artemhhh/bestieverse-bot:${APP_VERSION:?APP_VERSION is required}
+    image: artemhhh/bestieverse-bot:${IMAGE_TAG:?IMAGE_TAG is required}
     build:
       context: .
       dockerfile: cmd/bot/Dockerfile
@@ -61,7 +63,7 @@ services:
     logging: *default-logging
 
   notifier:
-    image: artemhhh/bestieverse-notifier:${APP_VERSION:?APP_VERSION is required}
+    image: artemhhh/bestieverse-notifier:${IMAGE_TAG:?IMAGE_TAG is required}
     build:
       context: .
       dockerfile: cmd/notifier/Dockerfile
@@ -75,7 +77,7 @@ services:
     logging: *default-logging
 
   scheduler:
-    image: artemhhh/bestieverse-scheduler:${APP_VERSION:?APP_VERSION is required}
+    image: artemhhh/bestieverse-scheduler:${IMAGE_TAG:?IMAGE_TAG is required}
     build:
       context: .
       dockerfile: cmd/scheduler/Dockerfile
