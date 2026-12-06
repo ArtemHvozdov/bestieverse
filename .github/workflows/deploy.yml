@@ -1,0 +1,136 @@
+name: Build and deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs on main are queued one at a time, so an older commit can never overwrite
+# a newer one. Superseded pull request builds are cancelled.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        service: [bot, notifier, scheduler, migrate]
+    env:
+      # Must match the image names in docker-compose.yml.
+      IMAGE: artemhhh/bestieverse-${{ matrix.service }}
+      # Only main publishes images: pull requests and manual runs from other
+      # branches are build checks.
+      PUSH: ${{ github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: env.PUSH == 'true'
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: cmd/${{ matrix.service }}/Dockerfile
+          platforms: linux/amd64
+          push: ${{ env.PUSH == 'true' }}
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy:
+    name: Deploy to VPS
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Configure SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          for name in DEPLOY_DIR VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is not set"
+              exit 1
+            fi
+          done
+          if [[ ! "$DEPLOY_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::DEPLOY_DIR must be an absolute path without spaces or special characters"
+            exit 1
+          fi
+
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<SSH_CONFIG
+          Host vps
+            HostName $VPS_HOST
+            User $VPS_USER
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            UserKnownHostsFile ~/.ssh/known_hosts
+            StrictHostKeyChecking yes
+            BatchMode yes
+            ConnectTimeout 15
+            ServerAliveInterval 30
+          SSH_CONFIG
+
+      - name: Copy docker-compose.yml
+        run: scp docker-compose.yml "vps:$DEPLOY_DIR/docker-compose.yml.new"
+
+      - name: Deploy
+        run: |
+          ssh vps bash -s -- "$DEPLOY_DIR" "$IMAGE_TAG" <<'REMOTE'
+          set -euo pipefail
+          cd "$1"
+          tag="$2"
+
+          if [ ! -f .env ]; then
+            echo "Missing $1/.env on the server" >&2
+            exit 1
+          fi
+
+          mv docker-compose.yml.new docker-compose.yml
+
+          # Replace only IMAGE_TAG; keep all other variables and file permissions.
+          tmp="$(mktemp .env.XXXXXX)"
+          trap 'rm -f "$tmp"' EXIT
+          cp -p .env "$tmp"
+          awk '!/^IMAGE_TAG=/' .env > "$tmp"
+          printf 'IMAGE_TAG=%s\n' "$tag" >> "$tmp"
+          mv "$tmp" .env
+
+          # stdin carries this script, so keep docker from consuming it.
+          docker compose pull --quiet </dev/null
+          docker compose up -d --no-build --wait --wait-timeout 180 </dev/null
+          docker image prune --all --force --filter "until=168h" </dev/null
+          REMOTE
