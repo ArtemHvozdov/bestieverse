@@ -390,8 +390,9 @@ idle  ──[Хочу відповісти]──►  awaiting_answer
 ### Диаграмма
 
 ```
-scheduler
+scheduler (для task_12 также бот)
     └─► FinalizeRouter.Finalize(game, task)
+            ├─ task_result уже есть → пропуск (последняя таска и игра active → finishGame)
             ├─ GetAllByTask → []responses
             ├─ len==0 → send na_answers
             └─ finalizers[task.Summary.Type].Finalize(...)
@@ -441,7 +442,7 @@ type TaskFinalizer interface {
 
 ### Завершение игры (`finishGame`)
 
-Вызывается роутером после финализации последней таски (`TaskByOrder(task.Order+1) == nil`):
+Вызывается роутером после финализации последней таски (`TaskByOrder(task.Order+1) == nil`). Роутер запускает планировщик, а для task_12 — сразу после коллажа или ошибки генерации и сам бот:
 1. `gameRepo.SetFinished(game.ID)`
 2. Отправить `game.final_message_1` (GIF `game/final.gif`)
 3. `time.Sleep(TaskInfoInterval)`
@@ -561,9 +562,8 @@ Admin отправляет текст  ← message handler (суффикс ":adm
         ├─ Сохранить answers[questionID] = msg.Text
         ├─ Сообщение-вопрос ОСТАЁТСЯ в чате (со своей клавиатурой) — не удаляется
         ├─ Оставить ответ в чате
-        ├─ Отправить task12_reply
         │
-        ├─ Если остались вопросы → Следующий вопрос + обновить q_msg_id
+        ├─ Если остались вопросы → task12_reply + следующий вопрос + обновить q_msg_id
         │
         └─ Если все вопросы → completeAdminTask
 ```
@@ -572,7 +572,7 @@ Admin отправляет текст  ← message handler (суффикс ":adm
 
 ### Как ответы попадают в OpenAI prompt через Go-шаблон
 
-Ответы хранятся в `subtask_progress.answers_data` как `{"answers": {"city": "...", ...}, "q_msg_id": N}`. При завершении `completeAdminTask` рендерит `task.OpenAI.PromptTemplate` через `formatter.RenderTemplate` с данными:
+Пока вопросы не пройдены, ответы хранятся в `subtask_progress.answers_data` как `{"answers": {"city": "...", ...}, "q_msg_id": N}`; после последнего переносятся в `task_responses.response_data`. При завершении `completeAdminTask` рендерит `task.OpenAI.PromptTemplate` через `formatter.RenderTemplate` с данными:
 
 ```go
 struct{ Answers map[string]string }{ Answers: answers }
@@ -586,20 +586,43 @@ struct{ Answers map[string]string }{ Answers: answers }
 
 ### Финальный flow
 
+Финал игры не ждёт планировщика: бот вызывает `FinalizeRouter.Finalize` сам, сразу после результата генерации. Это единственная таска, где итоги подводятся не по `TaskFinalizeOffset`.
+
 ```
-completeAdminTask завершена
+completeAdminTask (все ответы получены)
     │
-FinalizeRouter.Finalize (scheduler)
+    ├─ taskResponseRepo.Create ({"answers", "answered_at"}) → SetIdle → удалить subtask_progress
+    │     └─ запись не удалась → сообщение об ошибке, игра не завершается, админ может ответить снова
+    ├─ SendingText → OpenAI (не дольше CollageGenerationTimeout)
     │
-    ├─ OpenAICollageFinalizer.Finalize
-    │   └─ taskResultRepo.GetByTask → проверяет что коллаж уже сгенерирован
+    ├─ успех: отправить коллаж + ReadyText
+    ├─ ошибка генерации, сохранения или отправки картинки:
+    │     отправить error_generating_collage (ссылка из SUPPORT_TELEGRAM_URL + ответы админа)
     │
-    └─ r.finishGame (task.Order+1 == nil — нет следующей таски)
-        ├─ gameRepo.SetFinished
-        ├─ Отправить game.final_message_1 (GIF)
-        ├─ time.Sleep(TaskInfoInterval)
-        └─ Отправить game.final_message_2 + реферальная ссылка
+    └─ пауза TaskInfoInterval → task_result {"answers", "image_generated"}
+          └─ FinalizeRouter.Finalize → результат есть, таска последняя, игра active → finishGame
+                ├─ gameRepo.SetFinished
+                ├─ game.final_message_1 (GIF)
+                ├─ time.Sleep(TaskInfoInterval)
+                └─ game.final_message_2
 ```
+
+Планировщик по `TaskFinalizeOffset` остаётся страховкой:
+
+| Состояние | Что делает `FinalizeRouter.Finalize` |
+|---|---|
+| Админ не ответил | `followup` из task_12.yaml → `finishGame` |
+| Есть `task_result`, игра ещё `active` | `finishGame` |
+| Есть ответ, нет `task_result`, с `answered_at` прошло меньше `CollageGenerationTimeout` | ошибка, повтор на следующем тике |
+| Есть ответ, нет `task_result`, времени прошло больше (генерация прервана) | `task_result` с `image_generated=false`, warn в лог → `finishGame`; сообщение об ошибке в чат не отправляется |
+
+Коллаж для записей с `image_generated=false` отправляется вручную.
+
+### Сообщение об ошибке генерации
+
+Шаблон `error_generating_collage` в `content/tasks/task_12.yaml` получает `{{.SupportURL}}` (из `SUPPORT_TELEGRAM_URL`) и `{{.Answers}}` — пары `Question`/`Answer` в порядке вопросов. Ответы HTML-экранируются и обрезаются до 400 символов (лимит Telegram — 4096 на сообщение). Отправляется с `tele.NoPreview`.
+
+`CollageGenerationTimeout` задаётся через `COLLAGE_GENERATION_TIMEOUT` (в `TEST_MODE` — `TEST_COLLAGE_GENERATION_TIMEOUT`), по умолчанию 5m.
 
 ---
 
@@ -673,4 +696,4 @@ make test-integration  # поднимает mysql_test, запускает _test
 | TestSkipTask | Integration | 3 пропуска, skip_count=3 в БД |
 | TestFinalizeText | Integration | Создание task_result с type=text, проверка GetByTask |
 
-`task_result` создаётся в `completeAdminTask` (поле `image_generated: true`), а не в `OpenAICollageFinalizer.Finalize`. Финализатор только верифицирует его наличие, что защищает от ситуации, когда scheduler пытается финализировать до того, как админ ответил.
+`task_result` для task_12 создаётся в `completeAdminTask`, а не в `OpenAICollageFinalizer.Finalize`: в нём хранится, получилась ли картинка (`image_generated`). Финализатор создаёт результат только за прерванную генерацию.

@@ -62,6 +62,11 @@ func (r *FinalizeRouter) Finalize(ctx context.Context, game *entity.Game, task *
 		return fmt.Errorf("finalize.Router: check existing result: %w", err)
 	}
 	if existing != nil {
+		// task_12 saves its result when the admin answers, before finalization, so an
+		// existing result of the last task must still finish a game that is active.
+		if game.Status == entity.GameActive && r.cfg.TaskByOrder(task.Order+1) == nil {
+			return r.finishGame(ctx, game)
+		}
 		r.log.Debug().
 			Str("chat", logger.ChatValue(game.ChatID, game.ChatName)).
 			Uint64("game", game.ID).

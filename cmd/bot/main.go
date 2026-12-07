@@ -104,6 +104,20 @@ func main() {
 		log,
 	)
 	pollHandler := subtask.NewPollHandler(gameRepo, bot, cfg, log)
+	finalizeRouter := finalize.NewFinalizeRouter(
+		taskResponseRepo,
+		taskResultRepo,
+		gameRepo,
+		bot,
+		mediaStorage,
+		cfg,
+		log,
+		finalize.NewTextFinalizer(taskResultRepo, mediaStorage, bot),
+		finalize.NewPredictionsFinalizer(playerRepo, taskResultRepo, bot),
+		finalize.NewWhoIsWhoFinalizer(playerRepo, taskResultRepo, bot),
+		finalize.NewCollageFinalizer(taskResultRepo, mediaStorage, bot, log),
+		finalize.NewOpenAICollageFinalizer(taskResultRepo, bot, cfg.Timings.CollageGenerationTimeout, log),
+	)
 	adminOnlyHandler := subtask.NewAdminOnlyHandler(
 		subtaskProgressRepo,
 		taskResponseRepo,
@@ -113,6 +127,8 @@ func main() {
 		bot,
 		&cfg.Messages,
 		&cfg.Timings,
+		cfg.Support.TelegramURL,
+		finalizeRouter,
 		log,
 	)
 
@@ -161,20 +177,6 @@ func main() {
 	bot.Handle(tele.OnSticker, messageHandler.OnMessage)
 
 	if cfg.TestMode {
-		finalizeRouter := finalize.NewFinalizeRouter(
-			taskResponseRepo,
-			taskResultRepo,
-			gameRepo,
-			bot,
-			mediaStorage,
-			cfg,
-			log,
-			finalize.NewTextFinalizer(taskResultRepo, mediaStorage, bot),
-			finalize.NewPredictionsFinalizer(playerRepo, taskResultRepo, bot),
-			finalize.NewWhoIsWhoFinalizer(playerRepo, taskResultRepo, bot),
-			finalize.NewCollageFinalizer(taskResultRepo, mediaStorage, bot, log),
-			finalize.NewOpenAICollageFinalizer(taskResultRepo, bot, log),
-		)
 		reminderSender := notifuc.NewReminderSender(gameRepo, notifRepo, bot, cfg, log)
 		testHandler := handler.NewTestCommandsHandler(
 			gameRepo, playerRepo, playerStateRepo, taskResponseRepo,

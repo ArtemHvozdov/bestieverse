@@ -21,6 +21,11 @@ type Timings struct {
 	// question in task_12 (admin_only). Gives the chat time to read the intro.
 	Task12IntroDelay time.Duration
 
+	// CollageGenerationTimeout bounds the OpenAI request in task_12. Once it has
+	// passed since the admin's answers were saved, a missing result means the
+	// generation was interrupted and the game can be finished.
+	CollageGenerationTimeout time.Duration
+
 	// Scheduler
 	TaskPublishInterval time.Duration // 24h (prod) — interval between task publications
 	TaskFinalizeOffset  time.Duration // 23h (prod) — how long after publish before finalize
@@ -74,17 +79,22 @@ func loadProdTimings() (Timings, error) {
 	if err != nil {
 		return Timings{}, fmt.Errorf("TASK12_INTRO_DELAY: %w", err)
 	}
+	collageTimeout, err := parseDurationEnv("COLLAGE_GENERATION_TIMEOUT", "5m")
+	if err != nil {
+		return Timings{}, fmt.Errorf("COLLAGE_GENERATION_TIMEOUT: %w", err)
+	}
 
 	return Timings{
-		DeleteMessageDelay:  deleteDelay,
-		JoinMessageDelay:    joinDelay,
-		TaskInfoInterval:    taskInfo,
-		SubtaskLockTimeout:  lockTimeout,
-		Task12IntroDelay:    task12IntroDelay,
-		TaskPublishInterval: publishInterval,
-		TaskFinalizeOffset:  finalizeOffset,
-		PollDuration:        pollDuration,
-		ReminderDelay:       reminderDelay,
+		CollageGenerationTimeout: collageTimeout,
+		DeleteMessageDelay:       deleteDelay,
+		JoinMessageDelay:         joinDelay,
+		TaskInfoInterval:         taskInfo,
+		SubtaskLockTimeout:       lockTimeout,
+		Task12IntroDelay:         task12IntroDelay,
+		TaskPublishInterval:      publishInterval,
+		TaskFinalizeOffset:       finalizeOffset,
+		PollDuration:             pollDuration,
+		ReminderDelay:            reminderDelay,
 	}, nil
 }
 
@@ -125,17 +135,22 @@ func loadTestTimings() (Timings, error) {
 	if err != nil {
 		return Timings{}, fmt.Errorf("TEST_TASK12_INTRO_DELAY: %w", err)
 	}
+	collageTimeout, err := parseDurationEnv("TEST_COLLAGE_GENERATION_TIMEOUT", "5m")
+	if err != nil {
+		return Timings{}, fmt.Errorf("TEST_COLLAGE_GENERATION_TIMEOUT: %w", err)
+	}
 
 	return Timings{
-		DeleteMessageDelay:  deleteDelay,
-		JoinMessageDelay:    joinDelay,
-		TaskInfoInterval:    taskInfo,
-		SubtaskLockTimeout:  lockTimeout,
-		Task12IntroDelay:    task12IntroDelay,
-		TaskPublishInterval: publishInterval,
-		TaskFinalizeOffset:  finalizeOffset,
-		PollDuration:        pollDuration,
-		ReminderDelay:       reminderDelay,
+		CollageGenerationTimeout: collageTimeout,
+		DeleteMessageDelay:       deleteDelay,
+		JoinMessageDelay:         joinDelay,
+		TaskInfoInterval:         taskInfo,
+		SubtaskLockTimeout:       lockTimeout,
+		Task12IntroDelay:         task12IntroDelay,
+		TaskPublishInterval:      publishInterval,
+		TaskFinalizeOffset:       finalizeOffset,
+		PollDuration:             pollDuration,
+		ReminderDelay:            reminderDelay,
 	}, nil
 }
 
