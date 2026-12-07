@@ -3,6 +3,8 @@ name: Build and deploy
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
   pull_request:
     branches: [main]
   workflow_dispatch:
