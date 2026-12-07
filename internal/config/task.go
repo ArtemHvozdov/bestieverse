@@ -32,6 +32,10 @@ type Task struct {
 	// the admin presses "Хочу відповісти" on task_12, before the first question.
 	// If empty, no intro message is sent.
 	RequestAnswerIntro string `yaml:"request_answer_intro"`
+
+	// ErrorGeneratingCollage is sent to the game chat when the task_12 collage
+	// cannot be generated. If empty, nothing is sent.
+	ErrorGeneratingCollage string `yaml:"error_generating_collage"`
 }
 
 // TaskSummary holds the finalization config for a task.

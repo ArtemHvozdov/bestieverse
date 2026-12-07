@@ -24,13 +24,20 @@ import (
 type testSender struct {
 	mu      sync.Mutex
 	sent    []interface{}
+	opts    [][]interface{}
 	deleted int
+
+	photoErr error // returned when a photo is sent
 }
 
-func (s *testSender) Send(_ tele.Recipient, what interface{}, _ ...interface{}) (*tele.Message, error) {
+func (s *testSender) Send(_ tele.Recipient, what interface{}, opts ...interface{}) (*tele.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sent = append(s.sent, what)
+	s.opts = append(s.opts, opts)
+	if _, isPhoto := what.(*tele.Photo); isPhoto && s.photoErr != nil {
+		return nil, s.photoErr
+	}
 	return &tele.Message{ID: len(s.sent)}, nil
 }
 func (s *testSender) Delete(_ tele.Editable) error {

@@ -91,7 +91,7 @@ func Load() (*Config, error) {
 	cfg.DB.Password = os.Getenv("DB_PASSWORD")
 
 	cfg.OpenAI.APIKey = os.Getenv("OPENAI_API_KEY")
-	cfg.OpenAI.Model = envOrDefault("OPENAI_MODEL", "gpt-image-1")
+	cfg.OpenAI.Model = envOrDefault("OPENAI_MODEL", "gpt-image-2.6-flare")
 
 	cfg.Media.Path = envOrDefault("MEDIA_PATH", "./assets/media")
 	cfg.Media.CachePath = envOrDefault("MEDIA_CACHE_PATH", "./data/media_cache.json")

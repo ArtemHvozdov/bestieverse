@@ -2,7 +2,9 @@ package finalize
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/ArtemHvozdov/bestieverse.git/internal/config"
 	"github.com/ArtemHvozdov/bestieverse.git/internal/domain/entity"
@@ -13,53 +15,77 @@ import (
 
 // OpenAICollageFinalizer handles summary.type == "openai_collage" (task_12).
 // The collage and task_result are created by the admin_only subtask handler at answer time.
-// This finalizer only verifies the result exists before the router calls finishGame.
+// This finalizer covers the case when the result is missing: the generation is still
+// running, or it was interrupted and the game has to be finished without it.
 type OpenAICollageFinalizer struct {
 	taskResultRepo repository.TaskResultRepository
 	sender         Sender
+	timeout        time.Duration
 	log            zerolog.Logger
 }
 
 func NewOpenAICollageFinalizer(
 	taskResultRepo repository.TaskResultRepository,
 	sender Sender,
+	generationTimeout time.Duration,
 	log zerolog.Logger,
 ) *OpenAICollageFinalizer {
 	return &OpenAICollageFinalizer{
 		taskResultRepo: taskResultRepo,
 		sender:         sender,
+		timeout:        generationTimeout,
 		log:            log,
 	}
 }
 
 func (f *OpenAICollageFinalizer) SupportedSummaryType() string { return SummaryTypeOpenAICollage }
 
-// Finalize verifies that the admin_only handler has already generated and saved the collage.
+// Finalize returns nil once the task can be considered complete. It returns an error
+// while the generation may still be running, so that the scheduler retries later.
 // Final game messages are sent by FinalizeRouter.finishGame after this returns nil.
 func (f *OpenAICollageFinalizer) Finalize(
 	ctx context.Context,
 	game *entity.Game,
 	task *config.Task,
-	_ []*entity.TaskResponse,
+	responses []*entity.TaskResponse,
 ) error {
 	result, err := f.taskResultRepo.GetByTask(ctx, game.ID, task.ID)
 	if err != nil {
 		return fmt.Errorf("openai_collage.Finalize: get task result: %w", err)
 	}
-	if result == nil {
-		f.log.Error().
-			Str("chat", logger.ChatValue(game.ChatID, game.ChatName)).
-			Uint64("game", game.ID).
-			Str("task", task.ID).
-			Msg("openai_collage: task_result not found — admin_only handler may not have completed")
-		return fmt.Errorf("openai_collage.Finalize: task_result missing for task %s", task.ID)
+	if result != nil {
+		return nil
 	}
 
-	f.log.Info().
+	// A response without answered_at keeps the zero time and counts as interrupted.
+	var data struct {
+		Answers    map[string]string `json:"answers"`
+		AnsweredAt time.Time         `json:"answered_at"`
+	}
+	if len(responses) > 0 {
+		if err := json.Unmarshal(responses[0].ResponseData, &data); err != nil {
+			f.log.Warn().Err(err).Uint64("game", game.ID).Msg("openai_collage: unreadable response data")
+		}
+	}
+	if time.Since(data.AnsweredAt) < f.timeout {
+		return fmt.Errorf("openai_collage.Finalize: collage generation still in progress for task %s", task.ID)
+	}
+
+	resultData, _ := json.Marshal(map[string]interface{}{"answers": data.Answers, "image_generated": false})
+	if err := f.taskResultRepo.Create(ctx, &entity.TaskResult{
+		GameID:      game.ID,
+		TaskID:      task.ID,
+		ResultData:  resultData,
+		FinalizedAt: time.Now(),
+	}); err != nil {
+		return fmt.Errorf("openai_collage.Finalize: save result: %w", err)
+	}
+
+	f.log.Warn().
 		Str("chat", logger.ChatValue(game.ChatID, game.ChatName)).
 		Uint64("game", game.ID).
 		Str("task", task.ID).
-		Msg("openai_collage: collage verified, ready for game finish")
+		Msg("openai_collage: generation was interrupted, collage must be sent manually")
 
 	return nil
 }

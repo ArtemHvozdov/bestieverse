@@ -77,7 +77,7 @@ func main() {
 		finalize.NewPredictionsFinalizer(playerRepo, taskResultRepo, bot),
 		finalize.NewWhoIsWhoFinalizer(playerRepo, taskResultRepo, bot),
 		finalize.NewCollageFinalizer(taskResultRepo, mediaStorage, bot, log),
-		finalize.NewOpenAICollageFinalizer(taskResultRepo, bot, log),
+		finalize.NewOpenAICollageFinalizer(taskResultRepo, bot, cfg.Timings.CollageGenerationTimeout, log),
 	)
 
 	log.Info().Msg("scheduler started")

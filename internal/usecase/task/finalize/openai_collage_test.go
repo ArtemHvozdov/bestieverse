@@ -21,6 +21,7 @@ func TestOpenAICollageFinalizer_SupportedSummaryType(t *testing.T) {
 	f := finalize.NewOpenAICollageFinalizer(
 		mocks.NewMockTaskResultRepository(ctrl),
 		&mockSender{},
+		time.Minute,
 		zerolog.Nop(),
 	)
 	if f.SupportedSummaryType() != finalize.SummaryTypeOpenAICollage {
@@ -55,7 +56,7 @@ func TestOpenAICollageFinalizer_Finalize_ResultExists_ReturnsNil(t *testing.T) {
 		GetByTask(gomock.Any(), uint64(1), "task_12").
 		Return(existingResult, nil)
 
-	f := finalize.NewOpenAICollageFinalizer(taskResultRepo, sender, zerolog.Nop())
+	f := finalize.NewOpenAICollageFinalizer(taskResultRepo, sender, time.Minute, zerolog.Nop())
 
 	err := f.Finalize(context.Background(), game, task, nil)
 	if err != nil {
@@ -68,7 +69,7 @@ func TestOpenAICollageFinalizer_Finalize_ResultExists_ReturnsNil(t *testing.T) {
 	}
 }
 
-func TestOpenAICollageFinalizer_Finalize_ResultMissing_ReturnsError(t *testing.T) {
+func TestOpenAICollageFinalizer_Finalize_GenerationRunning_ReturnsError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -86,10 +87,43 @@ func TestOpenAICollageFinalizer_Finalize_ResultMissing_ReturnsError(t *testing.T
 		GetByTask(gomock.Any(), uint64(1), "task_12").
 		Return(nil, nil) // nil means not found
 
-	f := finalize.NewOpenAICollageFinalizer(taskResultRepo, sender, zerolog.Nop())
+	f := finalize.NewOpenAICollageFinalizer(taskResultRepo, sender, time.Minute, zerolog.Nop())
 
-	err := f.Finalize(context.Background(), game, task, nil)
+	responseData, _ := json.Marshal(map[string]interface{}{"answered_at": time.Now()})
+	err := f.Finalize(context.Background(), game, task, []*entity.TaskResponse{{ResponseData: responseData}})
 	if err == nil {
 		t.Fatal("expected error when task_result is missing, got nil")
+	}
+}
+
+func TestOpenAICollageFinalizer_Finalize_GenerationInterrupted_SavesResult(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	taskResultRepo := mocks.NewMockTaskResultRepository(ctrl)
+	taskResultRepo.EXPECT().GetByTask(gomock.Any(), uint64(1), "task_12").Return(nil, nil)
+	taskResultRepo.EXPECT().
+		Create(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, r *entity.TaskResult) error {
+			var data map[string]interface{}
+			if err := json.Unmarshal(r.ResultData, &data); err != nil {
+				t.Fatalf("unmarshal result: %v", err)
+			}
+			if data["image_generated"] != false || data["answers"] == nil {
+				t.Errorf("unexpected result data: %s", r.ResultData)
+			}
+			return nil
+		})
+
+	f := finalize.NewOpenAICollageFinalizer(taskResultRepo, &mockSender{}, time.Minute, zerolog.Nop())
+
+	responseData, _ := json.Marshal(map[string]interface{}{
+		"answers":     map[string]string{"city": "Київ"},
+		"answered_at": time.Now().Add(-time.Hour),
+	})
+	err := f.Finalize(context.Background(), &entity.Game{ID: 1, ChatID: 100}, &config.Task{ID: "task_12"},
+		[]*entity.TaskResponse{{ResponseData: responseData}})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

@@ -3,6 +3,7 @@ package subtask_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -79,6 +80,13 @@ func testNonAdminPlayer() *entity.Player {
 	}
 }
 
+type mockFinalizer struct{ calls int }
+
+func (m *mockFinalizer) Finalize(_ context.Context, _ *entity.Game, _ *config.Task) error {
+	m.calls++
+	return nil
+}
+
 func makeAdminHandler(
 	progressRepo *mocks.MockSubtaskProgressRepository,
 	taskResponseRepo *mocks.MockTaskResponseRepository,
@@ -86,7 +94,12 @@ func makeAdminHandler(
 	playerStateRepo *mocks.MockPlayerStateRepository,
 	gen *mockImageGenerator,
 	sender *testSender,
+	finalizers ...*mockFinalizer,
 ) *subtask.AdminOnlyHandler {
+	finalizer := &mockFinalizer{}
+	if len(finalizers) > 0 {
+		finalizer = finalizers[0]
+	}
 	return subtask.NewAdminOnlyHandler(
 		progressRepo,
 		taskResponseRepo,
@@ -95,7 +108,9 @@ func makeAdminHandler(
 		gen,
 		sender,
 		testAdminMsgs(),
-		&config.Timings{DeleteMessageDelay: time.Millisecond},
+		&config.Timings{DeleteMessageDelay: time.Millisecond, CollageGenerationTimeout: time.Minute},
+		"https://t.me/support",
+		finalizer,
 		zerolog.Nop(),
 	)
 }
@@ -452,7 +467,8 @@ func TestAdminHandleAnswer_LastQuestion_CallsOpenAIAndSavesResponse(t *testing.T
 		Return(nil)
 
 	gen := &mockImageGenerator{imageBytes: []byte("fake-png-data")}
-	h := makeAdminHandler(progressRepo, taskResponseRepo, taskResultRepo, playerStateRepo, gen, sender)
+	finalizer := &mockFinalizer{}
+	h := makeAdminHandler(progressRepo, taskResponseRepo, taskResultRepo, playerStateRepo, gen, sender, finalizer)
 
 	game := testAdminGame()
 	task := testAdminTask()
@@ -460,6 +476,9 @@ func TestAdminHandleAnswer_LastQuestion_CallsOpenAIAndSavesResponse(t *testing.T
 	msg := &tele.Message{Text: "The Beatles"}
 	err := h.HandleAnswer(context.Background(), game, player, task, msg)
 	require.NoError(t, err)
+
+	// The game is finished right after the collage.
+	assert.Equal(t, 1, finalizer.calls)
 
 	// Response created with correct status
 	require.NotNil(t, capturedResponse)
@@ -478,4 +497,103 @@ func TestAdminHandleAnswer_LastQuestion_CallsOpenAIAndSavesResponse(t *testing.T
 	time.Sleep(5 * time.Millisecond)
 	assert.Equal(t, 0, sender.deleted)
 	assert.GreaterOrEqual(t, len(sender.sent), 1)
+}
+
+func TestAdminHandleAnswer_GenerationFails_SendsErrorMessage(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	progressRepo := mocks.NewMockSubtaskProgressRepository(ctrl)
+	taskResponseRepo := mocks.NewMockTaskResponseRepository(ctrl)
+	taskResultRepo := mocks.NewMockTaskResultRepository(ctrl)
+	playerStateRepo := mocks.NewMockPlayerStateRepository(ctrl)
+	sender := &testSender{}
+
+	initialPD, _ := json.Marshal(map[string]interface{}{
+		"answers": map[string]string{"city": "Київ"},
+	})
+	progressRepo.EXPECT().
+		Get(gomock.Any(), testGameID, testPlayerID, "task_12").
+		Return(&entity.SubtaskProgress{QuestionIndex: 1, AnswersData: initialPD}, nil)
+
+	// All answers, including the last one, are saved and the admin is released.
+	taskResponseRepo.EXPECT().
+		Create(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, r *entity.TaskResponse) error {
+			var data struct {
+				Answers    map[string]string `json:"answers"`
+				AnsweredAt time.Time         `json:"answered_at"`
+			}
+			require.NoError(t, json.Unmarshal(r.ResponseData, &data))
+			assert.Equal(t, map[string]string{"city": "Київ", "concert": "The Beatles"}, data.Answers)
+			assert.WithinDuration(t, time.Now(), data.AnsweredAt, time.Minute)
+			return nil
+		})
+	playerStateRepo.EXPECT().SetIdle(gomock.Any(), testGameID, testPlayerID).Return(nil)
+	progressRepo.EXPECT().Delete(gomock.Any(), testGameID, testPlayerID, "task_12").Return(nil)
+	taskResultRepo.EXPECT().
+		Create(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, r *entity.TaskResult) error {
+			assert.JSONEq(t, `{"answers":{"city":"Київ","concert":"The Beatles"},"image_generated":false}`, string(r.ResultData))
+			return nil
+		})
+
+	genErr := errors.New("openai unavailable")
+	finalizer := &mockFinalizer{}
+	h := makeAdminHandler(progressRepo, taskResponseRepo, taskResultRepo, playerStateRepo, &mockImageGenerator{err: genErr}, sender, finalizer)
+
+	task := testAdminTask()
+	task.ErrorGeneratingCollage = `<a href="{{.SupportURL}}">техпідтримка</a>{{range .Answers}}
+{{.Question}} - {{.Answer}}{{end}}`
+
+	err := h.HandleAnswer(context.Background(), testAdminGame(), testPlayer(), task, &tele.Message{Text: "The Beatles"})
+	require.ErrorIs(t, err, genErr)
+	assert.Equal(t, 1, finalizer.calls) // the game is finished right away
+
+	// "generating" notice followed by the error message, which is not auto-deleted.
+	require.Len(t, sender.sent, 2)
+	assert.Equal(t, `<a href="https://t.me/support">техпідтримка</a>
+Куди поїдемо? - Київ
+Який концерт? - The Beatles`, sender.sent[1])
+	assert.Contains(t, sender.opts[1], tele.NoPreview)
+	time.Sleep(5 * time.Millisecond)
+	assert.Equal(t, 0, sender.deleted)
+}
+
+// A collage that Telegram rejects is handled like a failed generation.
+func TestAdminHandleAnswer_PhotoSendFails_SendsErrorAndFinishes(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	progressRepo := mocks.NewMockSubtaskProgressRepository(ctrl)
+	taskResponseRepo := mocks.NewMockTaskResponseRepository(ctrl)
+	taskResultRepo := mocks.NewMockTaskResultRepository(ctrl)
+	playerStateRepo := mocks.NewMockPlayerStateRepository(ctrl)
+	sendErr := errors.New("telegram rejected the photo")
+	sender := &testSender{photoErr: sendErr}
+	finalizer := &mockFinalizer{}
+
+	progressRepo.EXPECT().
+		Get(gomock.Any(), testGameID, testPlayerID, "task_12").
+		Return(&entity.SubtaskProgress{QuestionIndex: 1, AnswersData: []byte(`{"answers":{"city":"Київ"}}`)}, nil)
+	taskResponseRepo.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
+	playerStateRepo.EXPECT().SetIdle(gomock.Any(), testGameID, testPlayerID).Return(nil)
+	progressRepo.EXPECT().Delete(gomock.Any(), testGameID, testPlayerID, "task_12").Return(nil)
+	taskResultRepo.EXPECT().
+		Create(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, r *entity.TaskResult) error {
+			assert.Contains(t, string(r.ResultData), `"image_generated":false`)
+			return nil
+		})
+
+	gen := &mockImageGenerator{imageBytes: []byte("fake-png-data")}
+	h := makeAdminHandler(progressRepo, taskResponseRepo, taskResultRepo, playerStateRepo, gen, sender, finalizer)
+
+	task := testAdminTask()
+	task.ErrorGeneratingCollage = "Щось пішло не так"
+
+	err := h.HandleAnswer(context.Background(), testAdminGame(), testPlayer(), task, &tele.Message{Text: "The Beatles"})
+	require.ErrorIs(t, err, sendErr)
+	assert.Equal(t, task.ErrorGeneratingCollage, sender.sent[len(sender.sent)-1])
+	assert.Equal(t, 1, finalizer.calls)
 }

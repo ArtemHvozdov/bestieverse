@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"os"
 	"time"
 
@@ -20,6 +21,22 @@ import (
 // *openai.Client satisfies this interface.
 type ImageGenerator interface {
 	GenerateCollage(ctx context.Context, prompt string) ([]byte, error)
+}
+
+// maxErrorAnswerRunes caps each answer quoted in the collage error message, so that
+// the whole message stays within Telegram's 4096-character limit.
+const maxErrorAnswerRunes = 400
+
+// answeredQuestion is one question-answer pair of the collage error message.
+type answeredQuestion struct {
+	Question string
+	Answer   string
+}
+
+// TaskFinalizer finalizes a task of a game.
+// *finalize.FinalizeRouter satisfies this interface.
+type TaskFinalizer interface {
+	Finalize(ctx context.Context, game *entity.Game, task *config.Task) error
 }
 
 // adminProgressData holds persisted state between questions in task_12.
@@ -39,6 +56,8 @@ type AdminOnlyHandler struct {
 	sender              Sender
 	msgs                *config.Messages
 	timings             *config.Timings
+	supportURL          string
+	finalizer           TaskFinalizer
 	log                 zerolog.Logger
 }
 
@@ -51,6 +70,8 @@ func NewAdminOnlyHandler(
 	sender Sender,
 	msgs *config.Messages,
 	timings *config.Timings,
+	supportURL string,
+	finalizer TaskFinalizer,
 	log zerolog.Logger,
 ) *AdminOnlyHandler {
 	return &AdminOnlyHandler{
@@ -62,6 +83,8 @@ func NewAdminOnlyHandler(
 		sender:              sender,
 		msgs:                msgs,
 		timings:             timings,
+		supportURL:          supportURL,
+		finalizer:           finalizer,
 		log:                 log,
 	}
 }
@@ -278,6 +301,31 @@ func (h *AdminOnlyHandler) completeAdminTask(
 ) error {
 	chat := &tele.Chat{ID: game.ChatID}
 
+	// Persist the answers and release the admin before generating: otherwise any
+	// further message from them, during generation or after a failure, would be
+	// taken as the last answer again and start another generation.
+	// answered_at lets the finalizer tell a running generation from an interrupted one.
+	responseData, _ := json.Marshal(map[string]interface{}{"answers": answers, "answered_at": time.Now()})
+	resp := &entity.TaskResponse{
+		GameID:       game.ID,
+		PlayerID:     player.ID,
+		TaskID:       task.ID,
+		Status:       entity.ResponseAnswered,
+		ResponseData: responseData,
+	}
+	if err := h.taskResponseRepo.Create(ctx, resp); err != nil {
+		h.sendCollageError(chat, task, answers)
+		return fmt.Errorf("subtask.admin_only.completeAdminTask: create response: %w", err)
+	}
+
+	if err := h.playerStateRepo.SetIdle(ctx, game.ID, player.ID); err != nil {
+		h.log.Error().Err(err).Msg("admin_only: failed to set idle")
+	}
+
+	if err := h.subtaskProgressRepo.Delete(ctx, game.ID, player.ID, task.ID); err != nil {
+		h.log.Warn().Err(err).Msg("admin_only: failed to delete progress")
+	}
+
 	// Render OpenAI prompt
 	var prompt string
 	if task.OpenAI != nil {
@@ -294,42 +342,92 @@ func (h *AdminOnlyHandler) completeAdminTask(
 
 	h.sender.Send(chat, task.Summary.SendingText, formatter.ParseMode) //nolint:errcheck
 
-	imageBytes, err := h.openai.GenerateCollage(ctx, prompt)
+	genCtx, cancel := context.WithTimeout(ctx, h.timings.CollageGenerationTimeout)
+	defer cancel()
+
+	imageBytes, err := h.openai.GenerateCollage(genCtx, prompt)
 	if err != nil {
-		return fmt.Errorf("subtask.admin_only.completeAdminTask: generate collage: %w", err)
+		return h.failCollage(ctx, game, task, answers, fmt.Errorf("subtask.admin_only.completeAdminTask: generate collage: %w", err))
 	}
 
 	tmpPath, err := h.saveToTempFile(imageBytes)
 	if err != nil {
-		return fmt.Errorf("subtask.admin_only.completeAdminTask: save image: %w", err)
+		return h.failCollage(ctx, game, task, answers, fmt.Errorf("subtask.admin_only.completeAdminTask: save image: %w", err))
 	}
-
-	photo := &tele.Photo{
-		File:    tele.FromDisk(tmpPath),
-		Caption: task.Summary.ReadyText,
-	}
-	h.sender.Send(chat, photo, formatter.ParseMode) //nolint:errcheck
 
 	go func() {
 		time.Sleep(5 * time.Second)
 		os.Remove(tmpPath) //nolint:errcheck
 	}()
 
-	// Save task_response
-	responseData, _ := json.Marshal(map[string]interface{}{"answers": answers})
-	resp := &entity.TaskResponse{
-		GameID:       game.ID,
-		PlayerID:     player.ID,
-		TaskID:       task.ID,
-		Status:       entity.ResponseAnswered,
-		ResponseData: responseData,
+	photo := &tele.Photo{
+		File:    tele.FromDisk(tmpPath),
+		Caption: task.Summary.ReadyText,
 	}
-	if err := h.taskResponseRepo.Create(ctx, resp); err != nil {
-		return fmt.Errorf("subtask.admin_only.completeAdminTask: create response: %w", err)
+	if _, err := h.sender.Send(chat, photo, formatter.ParseMode); err != nil {
+		return h.failCollage(ctx, game, task, answers, fmt.Errorf("subtask.admin_only.completeAdminTask: send collage: %w", err))
 	}
 
-	// Save task_result so OpenAICollageFinalizer can verify it
-	resultData, _ := json.Marshal(map[string]interface{}{"answers": answers, "image_generated": true})
+	h.log.Info().
+		Str("chat", logger.ChatValue(game.ChatID, game.ChatName)).
+		Str("user", logger.UserValue(player.TelegramUserID, player.Username)).
+		Str("task", task.ID).
+		Msg("admin_only: task completed, collage generated")
+
+	if err := h.finishTask(ctx, game, task, answers, true); err != nil {
+		return fmt.Errorf("subtask.admin_only.completeAdminTask: %w", err)
+	}
+
+	return nil
+}
+
+// failCollage tells the chat that there is no collage and finishes the game the same
+// way as after a successful generation. It returns cause so that it gets logged.
+func (h *AdminOnlyHandler) failCollage(
+	ctx context.Context,
+	game *entity.Game,
+	task *config.Task,
+	answers map[string]string,
+	cause error,
+) error {
+	h.sendCollageError(&tele.Chat{ID: game.ChatID}, task, answers)
+	if err := h.finishTask(ctx, game, task, answers, false); err != nil {
+		h.log.Error().Err(err).Uint64("game", game.ID).Msg("admin_only: failed to finish the game")
+	}
+	return cause
+}
+
+// finishTask saves the task result and finishes the game right away instead of
+// waiting for the scheduler.
+func (h *AdminOnlyHandler) finishTask(
+	ctx context.Context,
+	game *entity.Game,
+	task *config.Task,
+	answers map[string]string,
+	imageGenerated bool,
+) error {
+	// The pause precedes saving: a saved result lets the scheduler finish the game
+	// too, so nothing must delay our own finalization after it.
+	time.Sleep(h.timings.TaskInfoInterval)
+
+	h.saveTaskResult(ctx, game, task, answers, imageGenerated)
+
+	if err := h.finalizer.Finalize(ctx, game, task); err != nil {
+		return fmt.Errorf("finalize: %w", err)
+	}
+	return nil
+}
+
+// saveTaskResult records the outcome of the collage generation. imageGenerated is
+// false when the collage has to be produced manually from the saved answers.
+func (h *AdminOnlyHandler) saveTaskResult(
+	ctx context.Context,
+	game *entity.Game,
+	task *config.Task,
+	answers map[string]string,
+	imageGenerated bool,
+) {
+	resultData, _ := json.Marshal(map[string]interface{}{"answers": answers, "image_generated": imageGenerated})
 	taskResult := &entity.TaskResult{
 		GameID:      game.ID,
 		TaskID:      task.ID,
@@ -339,22 +437,37 @@ func (h *AdminOnlyHandler) completeAdminTask(
 	if err := h.taskResultRepo.Create(ctx, taskResult); err != nil {
 		h.log.Warn().Err(err).Msg("admin_only: failed to save task result")
 	}
+}
 
-	if err := h.subtaskProgressRepo.Delete(ctx, game.ID, player.ID, task.ID); err != nil {
-		h.log.Warn().Err(err).Msg("admin_only: failed to delete progress")
+// sendCollageError tells the game chat that the collage could not be generated
+// and quotes the admin's answers in question order.
+// A send failure is only logged so that the original error reaches the caller.
+func (h *AdminOnlyHandler) sendCollageError(chat *tele.Chat, task *config.Task, answers map[string]string) {
+	if task.ErrorGeneratingCollage == "" {
+		return
+	}
+	pairs := make([]answeredQuestion, 0, len(task.Questions))
+	for _, q := range task.Questions {
+		answer := []rune(answers[q.ID])
+		if len(answer) > maxErrorAnswerRunes {
+			answer = append(answer[:maxErrorAnswerRunes], '…')
+		}
+		// Answers are user input and must not be parsed as HTML.
+		pairs = append(pairs, answeredQuestion{Question: q.Text, Answer: html.EscapeString(string(answer))})
 	}
 
-	if err := h.playerStateRepo.SetIdle(ctx, game.ID, player.ID); err != nil {
-		return fmt.Errorf("subtask.admin_only.completeAdminTask: set idle: %w", err)
+	text, err := formatter.RenderTemplate(task.ErrorGeneratingCollage, struct {
+		SupportURL string
+		Answers    []answeredQuestion
+	}{h.supportURL, pairs})
+	if err != nil {
+		h.log.Error().Err(err).Msg("admin_only: failed to render collage error message")
+		return
 	}
-
-	h.log.Info().
-		Str("chat", logger.ChatValue(game.ChatID, game.ChatName)).
-		Str("user", logger.UserValue(player.TelegramUserID, player.Username)).
-		Str("task", task.ID).
-		Msg("admin_only: task completed, collage generated")
-
-	return nil
+	// NoPreview hides the support account card and its "send message" button.
+	if _, err := h.sender.Send(chat, text, formatter.ParseMode, tele.NoPreview); err != nil {
+		h.log.Error().Err(err).Int64("chat_id", chat.ID).Msg("admin_only: failed to send collage error message")
+	}
 }
 
 func (h *AdminOnlyHandler) saveToTempFile(data []byte) (string, error) {

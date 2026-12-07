@@ -23,8 +23,8 @@ func NewClient(apiKey, model string) *Client {
 }
 
 // GenerateCollage sends a prompt to OpenAI and returns the generated image as PNG bytes.
-// ResponseFormat is intentionally omitted: gpt-image-1 always returns b64_json and
-// rejects requests that include the response_format parameter.
+// ResponseFormat is intentionally omitted: GPT Image models always return b64_json and
+// reject requests that include the response_format parameter.
 func (c *Client) GenerateCollage(ctx context.Context, prompt string) ([]byte, error) {
 	resp, err := c.client.CreateImage(ctx, openai.ImageRequest{
 		Model:  c.model,

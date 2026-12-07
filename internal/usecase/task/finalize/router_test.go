@@ -366,3 +366,48 @@ func TestRouter_AlreadyFinalized_Skips(t *testing.T) {
 		t.Error("no message should be sent for already-finalized task")
 	}
 }
+
+// A result of the last task saved before finalization (task_12) must still finish
+// an active game, and must not repeat the final messages for a finished one.
+func TestRouter_ExistingResultOfLastTask(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   entity.GameStatus
+		order    int
+		finishes bool
+	}{
+		{"last task, active game", entity.GameActive, 2, true},
+		{"last task, finished game", entity.GameFinished, 2, false},
+		{"not the last task", entity.GameActive, 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			taskResultRepo := mocks.NewMockTaskResultRepository(ctrl)
+			gameRepo := mocks.NewMockGameRepository(ctrl)
+			sender := &mockSender{}
+
+			game := &entity.Game{ID: 1, ChatID: 100, Status: tc.status}
+			task := &config.Task{ID: "task", Order: tc.order}
+
+			taskResultRepo.EXPECT().GetByTask(gomock.Any(), game.ID, task.ID).Return(&entity.TaskResult{}, nil)
+			wantSent := 0
+			if tc.finishes {
+				gameRepo.EXPECT().SetFinished(gomock.Any(), game.ID).Return(nil)
+				wantSent = 2
+			}
+
+			router := makeRouter(ctrl, mocks.NewMockTaskResponseRepository(ctrl), taskResultRepo, gameRepo, sender,
+				[]config.Task{{Order: 1}, {Order: 2}})
+
+			if err := router.Finalize(context.Background(), game, task); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(sender.sent) != wantSent {
+				t.Errorf("expected %d messages, got %d", wantSent, len(sender.sent))
+			}
+		})
+	}
+}
