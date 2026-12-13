@@ -394,7 +394,8 @@ scheduler (для task_12 также бот)
     └─► FinalizeRouter.Finalize(game, task)
             ├─ task_result уже есть → пропуск (последняя таска и игра active → finishGame)
             ├─ GetAllByTask → []responses
-            ├─ len==0 → send na_answers
+            ├─ len==0 → send na_answers (отправка не удалась и таска не последняя →
+            │            ошибка без task_result, повтор на следующем тике)
             └─ finalizers[task.Summary.Type].Finalize(...)
                     ├─ TextFinalizer         (summary.type = "text")
                     ├─ PredictionsFinalizer  (summary.type = "predictions")

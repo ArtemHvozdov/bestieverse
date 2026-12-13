@@ -87,6 +87,33 @@ func TestRouter_NoResponses_SendsNaAnswers(t *testing.T) {
 	}
 }
 
+// A failed send must leave the task unfinalized so the scheduler retries it.
+func TestRouter_NoResponses_SendFails_ResultNotSaved(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	taskResponseRepo := mocks.NewMockTaskResponseRepository(ctrl)
+	taskResultRepo := mocks.NewMockTaskResultRepository(ctrl)
+	gameRepo := mocks.NewMockGameRepository(ctrl)
+	sendErr := errors.New("network down")
+	sender := &mockSender{sendErr: sendErr}
+
+	game := &entity.Game{ID: 1, ChatID: 100}
+	task := &config.Task{ID: "task_01", Order: 1, Summary: config.TaskSummary{Type: "text"}}
+
+	taskResultRepo.EXPECT().GetByTask(gomock.Any(), game.ID, task.ID).Return(nil, nil)
+	taskResponseRepo.EXPECT().GetAllByTask(gomock.Any(), game.ID, task.ID).Return(nil, nil)
+	// No Create expectation: gomock fails the test if the result is saved.
+
+	router := makeRouter(ctrl, taskResponseRepo, taskResultRepo, gameRepo, sender,
+		[]config.Task{{Order: 1}, {Order: 2}})
+
+	err := router.Finalize(context.Background(), game, task)
+	if !errors.Is(err, sendErr) {
+		t.Fatalf("expected send error, got %v", err)
+	}
+}
+
 // TestRouter_NoResponses_AdminOnly_SendsFollowupText verifies that admin_only tasks
 // use their own Followup text instead of the generic NaAnswers message.
 func TestRouter_NoResponses_AdminOnly_SendsFollowupText(t *testing.T) {

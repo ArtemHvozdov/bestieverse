@@ -10,11 +10,15 @@ type mockSender struct {
 	sent    []interface{}
 	opts    [][]interface{}
 	deleted int
+	sendErr error
 }
 
 func (m *mockSender) Send(_ tele.Recipient, what interface{}, opts ...interface{}) (*tele.Message, error) {
 	m.sent = append(m.sent, what)
 	m.opts = append(m.opts, opts)
+	if m.sendErr != nil {
+		return nil, m.sendErr
+	}
 	return &tele.Message{ID: len(m.sent)}, nil
 }
 
