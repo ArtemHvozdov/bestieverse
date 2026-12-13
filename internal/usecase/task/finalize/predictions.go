@@ -14,7 +14,8 @@ import (
 )
 
 // PredictionsFinalizer handles summary.type == "predictions".
-// It sends a header, then a personal prediction for each responding player.
+// It sends a header, then a personal prediction for every player of the game,
+// whether or not they answered the task.
 type PredictionsFinalizer struct {
 	playerRepo     repository.PlayerRepository
 	taskResultRepo repository.TaskResultRepository
@@ -39,27 +40,18 @@ func (f *PredictionsFinalizer) Finalize(
 	ctx context.Context,
 	game *entity.Game,
 	task *config.Task,
-	responses []*entity.TaskResponse,
+	_ []*entity.TaskResponse,
 ) error {
-	// Build player map for quick lookup.
-	allPlayers, err := f.playerRepo.GetAllByGame(ctx, game.ID)
+	players, err := f.playerRepo.GetAllByGame(ctx, game.ID)
 	if err != nil {
 		return fmt.Errorf("predictions.Finalize: get players: %w", err)
-	}
-	playerByID := make(map[uint64]*entity.Player, len(allPlayers))
-	for _, p := range allPlayers {
-		playerByID[p.ID] = p
 	}
 
 	chat := &tele.Chat{ID: game.ChatID}
 
 	f.sender.Send(chat, task.Summary.HeaderText, formatter.ParseMode) //nolint:errcheck
 
-	for _, resp := range responses {
-		player, ok := playerByID[resp.PlayerID]
-		if !ok {
-			continue
-		}
+	for _, player := range players {
 		mention := formatter.Mention(player.TelegramUserID, player.Username, player.FirstName)
 		prediction := config.Random(task.Summary.Predictions)
 		text, err := formatter.RenderTemplate(prediction, struct{ Mention string }{Mention: mention})

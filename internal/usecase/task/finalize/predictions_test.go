@@ -48,11 +48,8 @@ func TestPredictionsFinalizer_SendsHeaderAndPredictions(t *testing.T) {
 		{ID: 20, GameID: 1, TelegramUserID: 222, Username: "bob"},
 		{ID: 30, GameID: 1, TelegramUserID: 333, Username: "carol"},
 	}
-	responses := []*entity.TaskResponse{
-		{ID: 1, GameID: 1, PlayerID: 10},
-		{ID: 2, GameID: 1, PlayerID: 20},
-		{ID: 3, GameID: 1, PlayerID: 30},
-	}
+	// Only alice answered; bob and carol must get predictions too.
+	responses := []*entity.TaskResponse{{ID: 1, GameID: 1, PlayerID: 10}}
 
 	playerRepo.EXPECT().GetAllByGame(gomock.Any(), game.ID).Return(players, nil)
 	taskResultRepo.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
@@ -69,6 +66,11 @@ func TestPredictionsFinalizer_SendsHeaderAndPredictions(t *testing.T) {
 	}
 	if sender.sent[0] != "Here are predictions" {
 		t.Errorf("first message should be header, got %q", sender.sent[0])
+	}
+	for i, want := range []string{"Hello @alice!", "Hello @bob!", "Hello @carol!"} {
+		if sender.sent[i+1] != want {
+			t.Errorf("message %d: expected %q, got %q", i+1, want, sender.sent[i+1])
+		}
 	}
 }
 

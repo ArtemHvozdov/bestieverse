@@ -82,7 +82,8 @@ func (r *FinalizeRouter) Finalize(ctx context.Context, game *entity.Game, task *
 
 	chat := &tele.Chat{ID: game.ChatID}
 
-	if len(responses) == 0 {
+	// Predictions go to every player, so they are sent even when nobody answered.
+	if len(responses) == 0 && task.Summary.Type != SummaryTypePredictions {
 		var text string
 		// admin_only tasks define their own "no answer" message in task.Followup;
 		// all other tasks fall back to the generic variative NaAnswers message.
