@@ -82,7 +82,8 @@ func (r *FinalizeRouter) Finalize(ctx context.Context, game *entity.Game, task *
 
 	chat := &tele.Chat{ID: game.ChatID}
 
-	if len(responses) == 0 {
+	// Predictions go to every player, so they are sent even when nobody answered.
+	if len(responses) == 0 && task.Summary.Type != SummaryTypePredictions {
 		var text string
 		// admin_only tasks define their own "no answer" message in task.Followup;
 		// all other tasks fall back to the generic variative NaAnswers message.
@@ -91,7 +92,19 @@ func (r *FinalizeRouter) Finalize(ctx context.Context, game *entity.Game, task *
 		} else {
 			text = config.Random(r.cfg.Messages.NaAnswers)
 		}
-		r.sender.Send(chat, text, formatter.ParseMode, tele.NoPreview) //nolint:errcheck
+		if _, err := r.sender.Send(chat, text, formatter.ParseMode, tele.NoPreview); err != nil {
+			// Without a saved result the next scheduler tick sends the message again.
+			// The retries stop when the next task is published. The last task has no
+			// next publication, so it is finished anyway to not leave the game stuck.
+			if r.cfg.TaskByOrder(task.Order+1) != nil {
+				return fmt.Errorf("finalize.Router: send no-answers message: %w", err)
+			}
+			r.log.Error().Err(err).
+				Str("chat", logger.ChatValue(game.ChatID, game.ChatName)).
+				Uint64("game", game.ID).
+				Str("task", task.ID).
+				Msg("finalize.Router: no-answers message of the last task not sent")
+		}
 
 		resultData, _ := json.Marshal(map[string]string{"type": "no_answers"})
 		if err := r.taskResultRepo.Create(ctx, &entity.TaskResult{

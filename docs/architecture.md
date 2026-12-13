@@ -394,10 +394,12 @@ scheduler (для task_12 также бот)
     └─► FinalizeRouter.Finalize(game, task)
             ├─ task_result уже есть → пропуск (последняя таска и игра active → finishGame)
             ├─ GetAllByTask → []responses
-            ├─ len==0 → send na_answers
+            ├─ len==0 (кроме predictions) → send na_answers (отправка не удалась и таска не последняя →
+            │            ошибка без task_result, повтор на следующем тике)
             └─ finalizers[task.Summary.Type].Finalize(...)
                     ├─ TextFinalizer         (summary.type = "text")
-                    ├─ PredictionsFinalizer  (summary.type = "predictions")
+                    ├─ PredictionsFinalizer  (summary.type = "predictions": всем игрокам,
+                    │                          даже если никто не ответил)
                     ├─ WhoIsWhoFinalizer     (summary.type = "who_is_who_results", Stage 8)
                     ├─ CollageFinalizer      (summary.type = "collage", Stage 7)
                     └─ OpenAICollageFinalizer(summary.type = "openai_collage", Stage 11)
