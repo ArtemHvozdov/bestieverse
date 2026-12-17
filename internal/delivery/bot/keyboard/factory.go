@@ -18,6 +18,14 @@ func JoinKeyboard(supportURL string) *tele.ReplyMarkup {
 	return kbd
 }
 
+// SupportKeyboard returns the inline keyboard with a link to tech support.
+func SupportKeyboard(supportURL string) *tele.ReplyMarkup {
+	kbd := &tele.ReplyMarkup{}
+	support := kbd.URL("Техпідтримка", supportURL)
+	kbd.Inline(kbd.Row(support))
+	return kbd
+}
+
 // StartKeyboard returns the inline keyboard with the "Start game" button.
 func StartKeyboard() *tele.ReplyMarkup {
 	kbd := &tele.ReplyMarkup{}

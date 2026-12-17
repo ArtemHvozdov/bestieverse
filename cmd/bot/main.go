@@ -143,6 +143,7 @@ func main() {
 	callbackHandler := handler.NewCallbackHandler(joiner, leaver, starter, requestAnswerer, skipper, votingCollageHandler, whoIsWhoHandler, adminOnlyHandler, cfg, log)
 	messageHandler := handler.NewMessageHandler(gameRepo, playerRepo, playerStateRepo, answerer, adminOnlyHandler, cfg, log)
 	pollAnswerHandler := handler.NewPollAnswerHandler(pollHandler, log)
+	startHandler := handler.NewStartHandler(cfg, log)
 
 	// Middleware
 	pc := botmw.PlayerCheck(gameRepo, playerRepo, bot, &cfg.Messages, &cfg.Timings, log)
@@ -152,6 +153,7 @@ func main() {
 	bot.Use(botmw.Recover(log))
 
 	// Routes — game management
+	bot.Handle("/start", startHandler.OnStart)
 	bot.Handle(tele.OnMyChatMember, chatMemberHandler.OnMyChatMember)
 	bot.Handle("\fgame_join", callbackHandler.OnJoin)
 	bot.Handle("\fgame_leave", callbackHandler.OnLeave, pc)

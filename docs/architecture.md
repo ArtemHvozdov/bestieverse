@@ -227,6 +227,23 @@ Game ──┬── Player ──── PlayerState
    status=finished ← task/finalize (Stage 5+)
 ```
 
+### Команда /start в личном чате
+
+```
+/start (или кнопка «Начать»)
+        │
+        ▼
+StartHandler.OnStart
+        │
+        ├── чат не личный → игнорируем
+        │
+        └── c.Send(bot_message_start + SupportKeyboard)
+                └── SUPPORT_TELEGRAM_URL пустой → без клавиатуры
+                    (Telegram отклоняет сообщение с пустой URL-кнопкой)
+```
+
+Это инструкция, как создать группу и добавить в неё бота. Usecase и БД не участвуют: ни игра, ни игрок не создаются. В группах `/start` перехватывается этим обработчиком и поэтому не попадает в `OnText` как ответ на таску.
+
 ### Обработка события «бот добавлен в чат»
 
 ```
@@ -264,6 +281,7 @@ Recover → PlayerCheck → Handler
 | Функция | Callback data | Применение |
 |---|---|---|
 | `JoinKeyboard()` | `game:join` | Приглашение войти в игру |
+| `SupportKeyboard(url)` | — (URL-кнопка) | Ссылка на техподдержку под инструкцией `/start` |
 | `StartKeyboard()` | `game:start` | Кнопка "Розпочати гру" (только для admin) |
 | `LeaveConfirmKeyboard()` | `game:leave_confirm` / `game:leave_cancel` | Подтверждение выхода |
 | `TaskKeyboard(taskID)` | `task:<id>:answer` / `task:<id>:skip` | Кнопки ответа на таску |
